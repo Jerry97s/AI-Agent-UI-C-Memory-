@@ -7,14 +7,22 @@ Windows에서 실행되는 **C++(Win32) 네이티브 AI Agent 채팅 UI**입니�
 
 ---
 
-## 기능 (MVP)
+## 사용 순서
 
-- **에이전트 URL**: 기본 `http://127.0.0.1:8787`
-  - 환경변수 `AGENT_BASE_URL` 또는 `AI_AGENT_URL`로 변경
-- **채팅 전송**: `POST /chat` (`{"message":"..."}`) → `{"reply":"..."}`
-- **UI**: 채팅 로그 / 입력창 / Send 버튼 / 상태(Ready/Sending/Error)
+앱을 열면 왼쪽에 현재 채팅, 오른쪽에 Memory Explorer가 표시된다. 기본 서버는 http://127.0.0.1:8787 이다. AGENT_BASE_URL 또는 AI_AGENT_URL로 바꿀 수 있다. 루프백 외에는 HTTPS를 사용한다. 서버가 인증을 요구하면 현재 범위의 토큰을 AGENT_CLIENT_TOKEN에 설정한다.
 
----
+| 화면 | 동작 |
+|---|---|
+| New session | 새 thread_id로 시작한다. 승인된 프로젝트 메모리는 유지한다. |
+| Memory Explorer · Refresh · < · > | 검토 권한으로 100개씩 조회한다. 목록에서 선택하면 본문이 표시된다. |
+| Approve · Reject | 대기 중인 메모리를 승인하거나 거절한다. 승인하면 이후 모델 요청에 포함될 수 있다. |
+| Revoke · Quarantine · Restore | 승인 철회, 의심 기록 격리, 거절·철회 기록의 재검토를 요청한다. |
+| 입력란 · Send | Enter 또는 Send로 현재 세션에 메시지를 보낸다. |
+| Propose note | 같은 입력란의 내용을 메모리로 제안한다. 검사 결과에 따라 대기 또는 격리된다. |
+
+서버가 AGENT_REVIEW_CHAT=1이면 Send 후 왼쪽에 모델 전송 미리보기가 표시된다. 내용을 확인한 후 하단 Approve를 누르거나 Cancel review로 취소한다. 취소하면 입력을 유지한다. 이 설정이 없으면 Send로 바로 모델에 요청한다. 앱에서 서버까지는 원문이 전달되므로 신뢰하는 서버만 지정한다.
+
+저장 결과가 불명확하면 Refresh로 확인한다. 같은 입력을 그대로 재시도하면 창이 유지되는 동안 같은 제안 번호를 사용한다. 네트워크 요청 중 창을 닫으면 진행 중인 호출을 기다리며 이미 전송된 작업이 반영될 수 있다.
 
 ## 기술 스택
 
@@ -65,81 +73,12 @@ cmake --build build --config Release
 
 ---
 
-## 에이전트 서버 실행 (참조 프로젝트)
+## 서버와 테스트
 
-`AI_Agent_UI\python\agent_server.py`를 먼저 실행하세요. (기본 `http://127.0.0.1:8787`)
+[Python 서버 설정](https://github.com/Jerry97s/AI-Fast-Server-Python-)에서 API 서버를 시작한다.
+메모리와 검토 모드는 해당 기능이 있는 서버가 필요하다. 기존 /chat 응답의 reply만 있는 경우에도 대화할 수 있다.
+Windows.Data.Json으로 요청과 응답을 처리한다. 빌드 후 아래 명령으로 JSON과 세션 처리 테스트를 실행한다.
 
----
-
-## 에이전트 HTTP API 요약
-
-### `GET /health`
-
-성공 응답(예):
-
-```json
-{
-  "status": "ok",
-  "version": "1.1.0",
-  "mode": "demo",
-  "model": null
-}
+```powershell
+ctest --test-dir build -C Release --output-on-failure
 ```
-
-### `POST /chat`
-
-요청:
-
-```json
-{ "message": "사용자 메시지" }
-```
-
-응답:
-
-```json
-{ "reply": "에이전트 응답 텍스트" }
-```
-
----
-
-## 아키텍처
-
-```
-┌──────────────────────────────────────┐
-│           사용자 / Win32 UI           │
-│  - 채팅 로그 / 입력 / 버튼 / 상태     │
-└──────────────┬───────────────────────┘
-               │ HTTP (WinHTTP)
-               │  - GET /health
-               │  - POST /chat
-               ▼
-┌──────────────────────────────────────┐
-│     Python Agent Server (FastAPI)     │
-│  - demo(에코) 또는 LLM 모드           │
-└──────────────────────────────────────┘
-```
-
----
-
-## 프로젝트 분석 (요약)
-
-### 강점
-
-- **의존성 최소화**: Win32 + WinHTTP로 외부 SDK 없이 동작
-- **API 호환성**: `AI_Agent_UI`의 `/health`, `/chat` 규격을 그대로 사용
-- **확장 포인트 명확**: UI와 통신을 `HttpAgentClient`로 분리
-
-### 리스크/제약
-
-- **JSON 파싱 단순화**: MVP에서는 `{"reply":"..."}` 형태에 최적화된 최소 파서(문자열 추출)만 사용
-- **UI 기능 제한**: WPF 버전의 탭/핀/드래그앤드롭/트레이/핫키/영속화는 아직 미구현
-- **원격 접속 보안**: 로컬 루프백 기준. 원격 노출 시 TLS/인증이 필요
-
-### 다음 작업(추천)
-
-- **정식 JSON 라이브러리 도입**: vcpkg/conan로 `nlohmann-json` 또는 `rapidjson` 연결
-- **스트리밍 응답**: SSE 또는 chunked response로 토큰 단위 UX
-- **대화 영속화/로그**: `state.json`, JSONL 로그(참조 프로젝트 방식)
-- **UI 고도화**: 대화 탭/핀/파일 업로드/트레이/전역 단축키
-
-

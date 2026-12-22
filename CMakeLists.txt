@@ -26,5 +26,22 @@ target_compile_definitions(AiAgentUiCpp PRIVATE
 
 target_link_libraries(AiAgentUiCpp PRIVATE
   winhttp
+  windowsapp
+  ole32
   comctl32
 )
+
+if(MSVC)
+  target_compile_options(AiAgentUiCpp PRIVATE /utf-8 /permissive-)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(protocol_test tests/protocol.cpp src/strings.cpp)
+  target_include_directories(protocol_test PRIVATE src)
+  target_link_libraries(protocol_test PRIVATE windowsapp)
+  if(MSVC)
+    target_compile_options(protocol_test PRIVATE /utf-8 /permissive-)
+  endif()
+  add_test(NAME chat_protocol COMMAND protocol_test)
+endif()
