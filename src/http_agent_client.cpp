@@ -1,305 +1,145 @@
 #include "http_agent_client.h"
-
-#include "strings.h"
-
 #include <Windows.h>
-#include <winhttp.h>
-
+#include "protocol.h"
+#include "strings.h"
+#include <chrono>
+#include <memory>
 #include <stdexcept>
-#include <string>
-#include <string_view>
-#include <utility>
+#include <winhttp.h>
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.Collections.h>
+
+using namespace winrt::Windows::Data::Json;
 
 namespace
 {
-std::string JsonEscape(std::string_view s)
+using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+void Check(bool ok)
 {
-  std::string out;
-  out.reserve(s.size() + 8);
-  for (char c : s)
-  {
-    switch (c)
-    {
-    case '\\': out += "\\\\"; break;
-    case '"': out += "\\\""; break;
-    case '\b': out += "\\b"; break;
-    case '\f': out += "\\f"; break;
-    case '\n': out += "\\n"; break;
-    case '\r': out += "\\r"; break;
-    case '\t': out += "\\t"; break;
-    default:
-      if (static_cast<unsigned char>(c) < 0x20)
-      {
-        char buf[7];
-        snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-        out += buf;
-      }
-      else
-      {
-        out += c;
-      }
-      break;
-    }
-  }
-  return out;
-}
-
-std::string BuildChatRequestBody(std::string_view message)
-{
-  return std::string("{\"message\":\"") + JsonEscape(message) + "\"}";
-}
-
-// Minimal extraction for {"reply":"..."}.
-// Assumes server returns compact/simple JSON as in docs/API.md.
-std::string ExtractJsonStringField(std::string_view jsonText, std::string_view key)
-{
-  // Find "key"
-  std::string needle = std::string("\"") + std::string(key) + "\"";
-  size_t pos = jsonText.find(needle);
-  if (pos == std::string_view::npos)
-    return {};
-  pos = jsonText.find(':', pos + needle.size());
-  if (pos == std::string_view::npos)
-    return {};
-  pos++;
-  while (pos < jsonText.size() && (jsonText[pos] == ' ' || jsonText[pos] == '\n' || jsonText[pos] == '\r' || jsonText[pos] == '\t'))
-    pos++;
-  if (pos >= jsonText.size() || jsonText[pos] != '"')
-    return {};
-  pos++; // after first quote
-
-  std::string out;
-  for (; pos < jsonText.size(); ++pos)
-  {
-    char c = jsonText[pos];
-    if (c == '"')
-      break;
-    if (c == '\\')
-    {
-      if (pos + 1 >= jsonText.size())
-        break;
-      char e = jsonText[++pos];
-      switch (e)
-      {
-      case '"': out.push_back('"'); break;
-      case '\\': out.push_back('\\'); break;
-      case '/': out.push_back('/'); break;
-      case 'b': out.push_back('\b'); break;
-      case 'f': out.push_back('\f'); break;
-      case 'n': out.push_back('\n'); break;
-      case 'r': out.push_back('\r'); break;
-      case 't': out.push_back('\t'); break;
-      // \uXXXX is not needed for our server replies; ignore gracefully.
-      default: out.push_back(e); break;
-      }
-    }
-    else
-    {
-      out.push_back(c);
-    }
-  }
-  return out;
-}
-
-struct ParsedBaseUrl
-{
-  std::wstring host;
-  INTERNET_PORT port = 0;
-  bool https = false;
-  std::wstring base_path; // no trailing slash ("" or "/api")
-};
-
-ParsedBaseUrl ParseBaseUrl(std::string base_url_utf8)
-{
-  std::wstring url = Utf8ToWide(base_url_utf8);
-  if (url.empty())
-    throw std::runtime_error("base_url is empty");
-
-  URL_COMPONENTS uc{};
-  uc.dwStructSize = sizeof(uc);
-  uc.dwSchemeLength = static_cast<DWORD>(-1);
-  uc.dwHostNameLength = static_cast<DWORD>(-1);
-  uc.dwUrlPathLength = static_cast<DWORD>(-1);
-
-  if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc))
-    throw std::runtime_error("invalid base_url");
-
-  ParsedBaseUrl out;
-  out.https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-  out.port = uc.nPort;
-
-  if (uc.lpszHostName && uc.dwHostNameLength > 0)
-    out.host.assign(uc.lpszHostName, uc.lpszHostName + uc.dwHostNameLength);
-
-  if (uc.lpszUrlPath && uc.dwUrlPathLength > 0)
-    out.base_path.assign(uc.lpszUrlPath, uc.lpszUrlPath + uc.dwUrlPathLength);
-
-  // Normalize base_path: remove trailing slash, but keep "/" as empty.
-  while (!out.base_path.empty() && out.base_path.back() == L'/')
-    out.base_path.pop_back();
-  if (out.base_path == L"/")
-    out.base_path.clear();
-
-  if (out.host.empty())
-    throw std::runtime_error("base_url host is empty");
-  if (out.port == 0)
-    out.port = out.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
-
-  return out;
-}
-
-std::wstring JoinPath(std::wstring base, std::wstring_view suffix)
-{
-  // base is "" or "/x"; suffix is "/health" etc.
-  if (base.empty())
-    return std::wstring(suffix);
-  if (suffix.empty())
-    return base;
-  return base + std::wstring(suffix);
-}
-
-std::string WinHttpRequestUtf8(
-  const ParsedBaseUrl& base,
-  std::wstring_view method,
-  std::wstring_view path,
-  std::string body_utf8,
-  std::wstring_view content_type)
-{
-  HINTERNET hSession = WinHttpOpen(L"AiAgentUiCpp/0.1",
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_NO_PROXY_NAME,
-    WINHTTP_NO_PROXY_BYPASS,
-    0);
-  if (!hSession)
-    throw std::runtime_error("WinHttpOpen failed");
-
-  DWORD timeoutMs = 30'000;
-  WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
-  HINTERNET hConnect = WinHttpConnect(hSession, base.host.c_str(), base.port, 0);
-  if (!hConnect)
-  {
-    WinHttpCloseHandle(hSession);
-    throw std::runtime_error("WinHttpConnect failed");
-  }
-
-  std::wstring fullPath = JoinPath(base.base_path, path);
-  DWORD flags = base.https ? WINHTTP_FLAG_SECURE : 0;
-
-  HINTERNET hRequest = WinHttpOpenRequest(
-    hConnect,
-    method.data(),
-    fullPath.c_str(),
-    nullptr,
-    WINHTTP_NO_REFERER,
-    WINHTTP_DEFAULT_ACCEPT_TYPES,
-    flags);
-  if (!hRequest)
-  {
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    throw std::runtime_error("WinHttpOpenRequest failed");
-  }
-
-  std::wstring headers = L"Accept: application/json\r\n";
-  if (!content_type.empty())
-  {
-    headers += L"Content-Type: ";
-    headers += content_type;
-    headers += L"\r\n";
-  }
-
-  const void* bodyPtr = body_utf8.empty() ? WINHTTP_NO_REQUEST_DATA : body_utf8.data();
-  DWORD bodyLen = body_utf8.empty() ? 0 : static_cast<DWORD>(body_utf8.size());
-
-  BOOL ok = WinHttpSendRequest(
-    hRequest,
-    headers.c_str(),
-    static_cast<DWORD>(headers.size()),
-    const_cast<void*>(bodyPtr),
-    bodyLen,
-    bodyLen,
-    0);
-  if (!ok)
-  {
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    throw std::runtime_error("WinHttpSendRequest failed");
-  }
-
-  ok = WinHttpReceiveResponse(hRequest, nullptr);
-  if (!ok)
-  {
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    throw std::runtime_error("WinHttpReceiveResponse failed");
-  }
-
-  DWORD status = 0;
-  DWORD statusSize = sizeof(status);
-  WinHttpQueryHeaders(hRequest,
-    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_HEADER_NAME_BY_INDEX,
-    &status,
-    &statusSize,
-    WINHTTP_NO_HEADER_INDEX);
-
-  std::string response;
-  for (;;)
-  {
-    DWORD avail = 0;
-    if (!WinHttpQueryDataAvailable(hRequest, &avail))
-      break;
-    if (avail == 0)
-      break;
-
-    size_t old = response.size();
-    response.resize(old + avail);
-    DWORD read = 0;
-    if (!WinHttpReadData(hRequest, response.data() + old, avail, &read))
-      break;
-    response.resize(old + read);
-  }
-
-  WinHttpCloseHandle(hRequest);
-  WinHttpCloseHandle(hConnect);
-  WinHttpCloseHandle(hSession);
-
-  if (status < 200 || status >= 300)
-  {
-    throw std::runtime_error("HTTP error: " + std::to_string(status) + " body=" + response);
-  }
-
-  return response;
+    if (!ok)
+        throw std::runtime_error("Request failed");
 }
 } // namespace
 
-HttpAgentClient::HttpAgentClient(std::string base_url)
-  : base_url_(std::move(base_url))
+HttpAgentClient::HttpAgentClient(std::string base_url, std::stop_token stop)
+    : base_url_(std::move(base_url)), stop_(stop)
 {
+}
+
+std::wstring HttpAgentClient::Request(const wchar_t *path, std::wstring body) const
+{
+    const auto url = Utf8ToWide(base_url_);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwUserNameLength = uc.dwPasswordLength = uc.dwExtraInfoLength =
+        DWORD(-1);
+    Check(WinHttpCrackUrl(url.c_str(), 0, 0, &uc) && uc.dwHostNameLength && !uc.dwUserNameLength &&
+          !uc.dwPasswordLength && !uc.dwExtraInfoLength);
+    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    bool tls = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    Check(tls || (uc.nScheme == INTERNET_SCHEME_HTTP &&
+                  (host == L"127.0.0.1" || host == L"localhost" || host == L"[::1]" || host == L"::1")));
+    std::wstring resource;
+    if (uc.dwUrlPathLength)
+        resource.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
+    while (!resource.empty() && resource.back() == L'/')
+        resource.pop_back();
+    resource += path;
+
+    auto token = GetEnvWide(L"AGENT_CLIENT_TOKEN");
+    std::wstring headers = L"Accept: application/json\r\nContent-Type: application/json\r\n";
+    if (!token.empty())
+    {
+        Check(token.find_first_of(L"\r\n") == std::wstring::npos);
+        headers += L"Authorization: Bearer " + token + L"\r\n";
+    }
+    Handle session(WinHttpOpen(L"AiAgentUiCpp/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0),
+                   WinHttpCloseHandle);
+    Check(session && WinHttpSetTimeouts(session.get(), 5000, 5000, 10000, 30000));
+    Handle connect(WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0), WinHttpCloseHandle);
+    Check(connect && !stop_.stop_requested());
+    Handle request(WinHttpOpenRequest(connect.get(), body.empty() ? L"GET" : L"POST", resource.c_str(), nullptr,
+                                      nullptr, nullptr, tls ? WINHTTP_FLAG_SECURE : 0),
+                   WinHttpCloseHandle);
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    Check(request && WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)));
+    auto bytes = WideToUtf8(body);
+    DWORD len = static_cast<DWORD>(bytes.size());
+    Check(!stop_.stop_requested() &&
+          WinHttpSendRequest(request.get(), headers.c_str(), DWORD(-1), len ? bytes.data() : nullptr, len, len, 0));
+    Check(WinHttpReceiveResponse(request.get(), nullptr));
+    DWORD code = 0, size = sizeof(code);
+    Check(WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code,
+                              &size, nullptr));
+    if (code == 401 || code == 403)
+        throw std::runtime_error("access");
+    if (code == 409)
+        throw std::runtime_error("conflict");
+    Check((code >= 200 && code < 300) || code == 428);
+    std::string response;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    for (;;)
+    {
+        char buf[16384];
+        DWORD count = 0;
+        Check(!stop_.stop_requested() && std::chrono::steady_clock::now() < deadline &&
+              WinHttpReadData(request.get(), buf, sizeof(buf), &count));
+        if (!count)
+            break;
+        response.append(buf, count);
+        Check(response.size() <= 4 * 1024 * 1024);
+    }
+    if (code == 428 && std::wstring_view(path) == L"/chat")
+    {
+        auto data = JsonObject::Parse(Utf8ToWide(response));
+        throw Review{data.GetNamedString(L"preview").c_str(), data.GetNamedString(L"approval").c_str()};
+    }
+    Check(code != 428);
+    return Utf8ToWide(response);
 }
 
 AgentHealth HttpAgentClient::GetHealth() const
 {
-  ParsedBaseUrl base = ParseBaseUrl(base_url_);
-  std::string resp = WinHttpRequestUtf8(base, L"GET", L"/health", {}, L"");
-
-  AgentHealth h;
-  h.status = ExtractJsonStringField(resp, "status");
-  h.version = ExtractJsonStringField(resp, "version");
-  h.mode = ExtractJsonStringField(resp, "mode");
-  h.model = ExtractJsonStringField(resp, "model");
-  return h;
+    auto j = JsonObject::Parse(Request(L"/health"));
+    return {WideToUtf8(j.GetNamedString(L"status")), WideToUtf8(j.GetNamedString(L"version", L"")),
+            WideToUtf8(j.GetNamedString(L"mode", L"")), WideToUtf8(j.GetNamedString(L"model", L""))};
 }
 
-std::string HttpAgentClient::Chat(std::string_view message) const
+std::string HttpAgentClient::Chat(std::string_view message, std::wstring_view thread, std::wstring_view approval) const
 {
-  ParsedBaseUrl base = ParseBaseUrl(base_url_);
-
-  std::string body = BuildChatRequestBody(message);
-  std::string resp = WinHttpRequestUtf8(base, L"POST", L"/chat", std::move(body), L"application/json");
-  return ExtractJsonStringField(resp, "reply");
+    return DecodeReply(Request(L"/chat", WithApproval(EncodeChat(message, thread), approval)), thread);
 }
 
+std::vector<Memory> HttpAgentClient::List(unsigned offset) const
+{
+    std::vector<Memory> result;
+    auto path = L"/v1/memory?review=true&offset=" + std::to_wstring(offset);
+    auto items = JsonObject::Parse(Request(path.c_str())).GetNamedArray(L"items");
+    for (const auto &value : items)
+    {
+        auto j = value.GetObject();
+        auto id = j.GetNamedString(L"id");
+        Check(id.size() == 32 && std::wstring_view(id).find_first_not_of(L"0123456789abcdef") == std::wstring::npos);
+        result.push_back({id.c_str(), j.GetNamedString(L"label").c_str(), j.GetNamedString(L"text").c_str(),
+                          j.GetNamedString(L"status").c_str(), j.GetNamedString(L"origin").c_str(),
+                          int(j.GetNamedNumber(L"revision"))});
+    }
+    return result;
+}
+
+void HttpAgentClient::Add(std::wstring_view note, std::wstring_view requestId) const
+{
+    JsonObject j;
+    j.SetNamedValue(L"request_id", JsonValue::CreateStringValue(requestId));
+    j.SetNamedValue(L"label", JsonValue::CreateStringValue(L"Note"));
+    j.SetNamedValue(L"text", JsonValue::CreateStringValue(note));
+    Request(L"/v1/memory", j.Stringify().c_str());
+}
+
+void HttpAgentClient::Decide(const Memory &item, std::wstring_view action) const
+{
+    JsonObject j;
+    j.SetNamedValue(L"action", JsonValue::CreateStringValue(action));
+    j.SetNamedValue(L"revision", JsonValue::CreateNumberValue(item.revision));
+    Request((L"/v1/memory/" + item.id).c_str(), j.Stringify().c_str());
+}
